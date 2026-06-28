@@ -1,0 +1,15 @@
+{
+    "guide": {
+        "type": "string",
+        "default": "攻略",
+        "description": "攻略查询触发词"
+    },
+    "global_guide": {
+        "type": "string",
+        "default": "国际服千里眼"
+    },
+    "cn_guide": {
+        "type": "string",
+        "default": "国服千里眼"
+    }
+}

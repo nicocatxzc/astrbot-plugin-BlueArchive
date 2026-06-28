@@ -1,0 +1,6 @@
+name: astrbot_plugin_ba
+display_name: Astrbot Plugin BlueArchive
+desc: 一个适用于Astrbot的BlueArchive攻略插件。
+version: v1.0.0
+author: nicocatxzc
+repo: https://github.com/nicocatxzc/astrbot-plugin-BlueArchive
