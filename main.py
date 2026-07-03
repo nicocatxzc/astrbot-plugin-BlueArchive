@@ -168,7 +168,6 @@ class BaGuidePlugin(Star):
             image_url = f"{ARONA_CDN}/s{item['content']}"
 
             yield event.image_result(image_url)
-            yield event.plain_result(f"「{item['name']}」的攻略图如上喵～")
 
         elif code == 101:
             items = data.get("data", [])
