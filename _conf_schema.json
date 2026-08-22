@@ -4,12 +4,40 @@
         "default": "攻略",
         "description": "攻略查询触发词"
     },
-    "global_guide": {
-        "type": "string",
-        "default": "国际服千里眼"
+    "global_actors": {
+        "type": "list",
+        "default": [
+            "国际服千里眼",
+            "国际服未来视",
+            "国际服卡池"
+        ],
+        "description": "国际服千里眼触发词，可设置多个别名"
     },
-    "cn_guide": {
-        "type": "string",
-        "default": "国服千里眼"
+    "cn_actors": {
+        "type": "list",
+        "default": [
+            "国服千里眼",
+            "国服未来视",
+            "国服卡池"
+        ],
+        "description": "国服千里眼触发词，可设置多个别名"
+    },
+    "global_acts": {
+        "type": "list",
+        "default": [
+            "国际服活动",
+            "国际服收益",
+            "国际服排期"
+        ],
+        "description": "国际服活动触发词，可设置多个别名"
+    },
+    "cn_acts": {
+        "type": "list",
+        "default": [
+            "国服活动",
+            "国服收益",
+            "国服排期"
+        ],
+        "description": "国服活动眼触发词，可设置多个别名"
     }
 }

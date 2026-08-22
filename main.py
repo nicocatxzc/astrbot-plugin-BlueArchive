@@ -1,10 +1,14 @@
 import aiohttp
 import re
 import json
+import os
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star
 from astrbot.api import logger, AstrBotConfig
+from astrbot.api.message_components import At, Image, Plain
+
+from .gamekee import GameKeeArticleFetcher
 
 ARONA_API = "https://arona.diyigemt.com/api/v2"
 ARONA_CDN = "https://arona.cdn.diyigemt.com/image"
@@ -81,33 +85,119 @@ class BaGuidePlugin(Star):
 
         msg = event.message_str.strip()
 
-        guide_cmd = self.config.get("guide", "攻略")
-        global_cmd = self.config.get("global_guide", "国际服千里眼")
-        cn_cmd = self.config.get("cn_guide", "国服千里眼")
+        guide_cmd = self.config.get(
+            "guide",
+            "攻略"
+        )
 
+        global_actors = self.config.get(
+            "global_actors",
+            [
+                "国际服千里眼",
+            ]
+        )
 
-        def extract(cmd: str):
-            if msg.startswith(cmd):
-                raw = msg[len(cmd):].lstrip()
-                return raw
-            return None
+        cn_actors = self.config.get(
+            "cn_actors",
+            [
+                "国服千里眼",
+            ]
+        )
 
+        global_acts = self.config.get(
+            "global_acts",
+            [
+                "国际服活动",
+            ]
+        )
 
-        raw = extract(guide_cmd)
-        if raw is not None:
+        cn_acts = self.config.get(
+            "cn_acts",
+            [
+                "国服活动",
+            ]
+        )
+
+        def extract(cmds: list[str]):
+            """
+            匹配命令别名。
+
+            返回：
+                (匹配到的命令, 参数)
+
+            例如：
+                国际服千里眼
+                    -> ("国际服千里眼", "")
+
+                国际服未来视 abc
+                    -> ("国际服未来视", "abc")
+
+                没有匹配
+                    -> (None, None)
+            """
+
+            # 长命令优先，避免存在前缀关系时产生错误匹配
+            print(msg)
+            for cmd in sorted(cmds, key=len, reverse=True):
+
+                if msg == cmd:
+                    return cmd, ""
+
+                if msg.startswith(cmd + " "):
+                    raw = msg[len(cmd):].lstrip()
+                    return cmd, raw
+
+            return None, None
+
+        # 攻略
+        matched, raw = extract([guide_cmd])
+
+        if matched is not None:
             async for r in self._handle_guide(event, raw):
                 yield r
             return
 
-        raw = extract(global_cmd)
-        if raw is not None:
-            async for r in self._send_fixed_guide(event, "国际服千里眼"):
+        # 国际服千里眼
+        matched, raw = extract(global_actors)
+
+        if matched is not None:
+            async for r in self._send_fixed_guide(
+                event,
+                "国际服千里眼"
+            ):
                 yield r
             return
 
-        raw = extract(cn_cmd)
-        if raw is not None:
-            async for r in self._send_fixed_guide(event, "国服千里眼"):
+        # 国服千里眼
+        matched, raw = extract(cn_actors)
+
+        if matched is not None:
+            async for r in self._send_fixed_guide(
+                event,
+                "国服千里眼"
+            ):
+                yield r
+            return
+
+        # 国际服活动
+        matched, raw = extract(global_acts)
+
+        if matched is not None:
+            async for r in self._send_fixed_guide(
+                event,
+                "国际服活动"
+            ):
+                yield r
+            return
+
+        # 国服活动
+        matched, raw = extract(cn_acts)
+
+        if matched is not None:
+            async for r in self._send_fixed_guide(
+                event,
+                "国服活动"
+            ):
                 yield r
             return
 
@@ -185,8 +275,75 @@ class BaGuidePlugin(Star):
             yield event.plain_result(f"查询失败（code={code})")
 
 
-    # 千里眼查询
+    # 排期查询
     async def _send_fixed_guide(self, event: AstrMessageEvent, name: str):
+        gamekee_config = {
+            "国际服千里眼": {
+                "content_id": 150045,
+                "cache_dir": "global",
+                "image_index": 0,
+            },
+            "国际服活动": {
+                "content_id": 150045,
+                "cache_dir": "global",
+                "image_index": 1,
+            },
+            "国服千里眼": {
+                "content_id": 712953,
+                "cache_dir": "cn",
+                "image_index": 0,
+            },
+            "国服活动": {
+                "content_id": 712953,
+                "cache_dir": "cn",
+                "image_index": 1,
+            },
+        }
+        gamekee_info = gamekee_config.get(name)
+        
+        if gamekee_info:
+            try:
+                plugin_dir = os.path.dirname(__file__)
+
+                cache_dir = os.path.join(
+                    plugin_dir,
+                    "cache",
+                    gamekee_info["cache_dir"],
+                )
+
+                fetcher = GameKeeArticleFetcher(
+                    cache_dir=cache_dir
+                )
+
+                actor, active = await fetcher.fetch(
+                    content_id=gamekee_info["content_id"],
+                    game_alias="ba",
+                )
+
+                # 根据 name 选择图片
+                if gamekee_info["image_index"] == 0:
+                    image_path = actor
+                else:
+                    image_path = active
+
+                # 确认文件存在
+                if os.path.isfile(image_path):
+                    yield event.chain_result([
+                        Image.fromFileSystem(
+                            str(image_path)
+                        )
+                    ])
+                    return
+
+                raise FileNotFoundError(
+                    f"GameKee 图片不存在：{image_path}"
+                )
+
+            except Exception as e:
+                # GameKee 失败，不直接向用户报错
+                # 而是继续走原来的 API 回退逻辑
+                logger.error(f"[GameKee] 获取「{name}」失败，"f"回退到 Arona API：{e}")
+
         async with aiohttp.ClientSession() as session:
             try:
                 async with session.get(
