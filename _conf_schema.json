@@ -4,6 +4,31 @@
         "default": "攻略",
         "description": "攻略查询触发词"
     },
+    "refresh_cmd": {
+        "type": "string",
+        "default": "刷新缓存",
+        "description": "缓存刷新指令触发词",
+        "hint": "发送「刷新缓存」清空全部缓存，也可带「攻略」或「排期」参数"
+    },
+    "image_format": {
+        "type": "string",
+        "default": "webp",
+        "options": ["webp", "png"],
+        "description": "发送图片的格式",
+        "hint": "webp 体积更小、发送更快；如客户端无法显示可改回 png"
+    },
+    "webp_quality": {
+        "type": "int",
+        "default": 80,
+        "description": "WebP 质量（1-100）",
+        "hint": "默认 80 在清晰度和体积之间比较均衡"
+    },
+    "webp_max_width": {
+        "type": "int",
+        "default": 1600,
+        "description": "WebP 最大宽度（像素）",
+        "hint": "0 表示保持原图尺寸；默认缩到 1600px 宽以进一步减小体积"
+    },
     "global_actors": {
         "type": "list",
         "default": [

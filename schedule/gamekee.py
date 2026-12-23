@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
 import aiohttp
+
+from astrbot.api import logger
+
+from ..common.image import to_webp
+from .cache import ScheduleCache
 
 
 class GameKeeArticleFetcher:
@@ -21,19 +25,25 @@ class GameKeeArticleFetcher:
     3. 请求 content_cdn
     4. 递归解析 content JSON
     5. 找出 height > 2000px 的图片
-    6. 取前两张：
-       - 第一张 -> actor-{时间戳}.png
-       - 第二张 -> active-{时间戳}.png
-    7. 本地缓存 1 小时
+    6. 取前两张，按配置转换为 WebP
+    7. 本地缓存 1 小时；刷新失败时继续使用旧缓存
     """
 
     DETAIL_API = "https://www.gamekee.com/v1/content/detail/{content_id}"
 
-    CACHE_EXPIRE = 60 * 60  # 1小时
-
-    def __init__(self, cache_dir: str | Path = "cache"):
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        cache_dir: str | Path = "cache",
+        use_webp: bool = True,
+        webp_quality: int = 80,
+        webp_max_width: int = 1600,
+        cache: ScheduleCache | None = None,
+    ):
+        self.cache = cache if cache is not None else ScheduleCache(cache_dir)
+        self.cache_dir = self.cache.dir
+        self.use_webp = use_webp
+        self.webp_quality = webp_quality
+        self.webp_max_width = webp_max_width
 
         # GameKee EdgeOne 防火墙要求的 Referer
         self.headers = {
@@ -59,17 +69,31 @@ class GameKeeArticleFetcher:
             (actor图片路径, active图片路径)
         """
 
-        # ---------------------------------------------------------
-        # 1. 优先检查 1 小时内的缓存
-        # ---------------------------------------------------------
-        cached = self._get_valid_cache()
-
+        cached = self.cache.get()
         if cached is not None:
             return cached
 
-        # ---------------------------------------------------------
-        # 2. 创建 HTTP Session
-        # ---------------------------------------------------------
+        # 同一缓存目录的并发请求只刷新一次，避免同时写坏缓存文件
+        async with self.cache.lock:
+            cached = self.cache.get()
+            if cached is not None:
+                return cached
+
+            try:
+                return await self._fetch_remote(content_id, game_alias)
+            except Exception as e:
+                # 数据源暂时不可用时，过期缓存比直接报错更有用
+                stale = self.cache.get(max_age=None)
+                if stale is None:
+                    raise
+                logger.warning(f"[GameKee] 刷新失败，使用过期缓存：{e!r}")
+                return stale
+
+    async def _fetch_remote(
+        self,
+        content_id: int,
+        game_alias: str,
+    ) -> tuple[Path, Path]:
         timeout = aiohttp.ClientTimeout(
             total=30,
             connect=10,
@@ -81,12 +105,8 @@ class GameKeeArticleFetcher:
             headers=self.headers,
         ) as session:
 
-            # -----------------------------------------------------
-            # 3. 获取文章详情
-            # -----------------------------------------------------
             detail_url = self.DETAIL_API.format(content_id=content_id)
 
-            # game-alias 是原请求中的重要参数/请求头
             detail_headers = {
                 "game-alias": game_alias,
                 "lang": "zh-cn",
@@ -112,9 +132,6 @@ class GameKeeArticleFetcher:
             if not isinstance(data, dict):
                 raise RuntimeError("GameKee 返回的数据格式异常")
 
-            # -----------------------------------------------------
-            # 4. 获取文章版本
-            # -----------------------------------------------------
             version = data.get("version")
 
             if not version:
@@ -133,9 +150,6 @@ class GameKeeArticleFetcher:
 
             content_url = self._normalize_url(content_cdn)
 
-            # -----------------------------------------------------
-            # 5. 请求文章实际内容
-            # -----------------------------------------------------
             content_response = await self._get_json(
                 session,
                 content_url,
@@ -159,9 +173,6 @@ class GameKeeArticleFetcher:
             else:
                 raise RuntimeError("文章 content 字段格式异常")
 
-            # -----------------------------------------------------
-            # 6. 递归查找图片
-            # -----------------------------------------------------
             images = self._find_large_images(
                 content,
                 min_height=2000,
@@ -176,31 +187,44 @@ class GameKeeArticleFetcher:
             first_image = images[0]
             second_image = images[1]
 
-            # -----------------------------------------------------
-            # 7. 下载图片
-            # -----------------------------------------------------
-            timestamp = int(time.time())
-
-            first_path = self.cache_dir / f"actor-{timestamp}.png"
-            second_path = self.cache_dir / f"active-{timestamp}.png"
-
-            await asyncio.gather(
-                self._download_image(
+            first_data, second_data = await asyncio.gather(
+                self._download_bytes(
                     session,
                     first_image["src"],
-                    first_path,
                 ),
-                self._download_image(
+                self._download_bytes(
                     session,
                     second_image["src"],
-                    second_path,
                 ),
             )
 
-            # -----------------------------------------------------
-            # 8. 清理旧缓存
-            # -----------------------------------------------------
-            self._cleanup_old_cache()
+            extension = "png"
+            if self.use_webp:
+                try:
+                    first_data, second_data = await asyncio.gather(
+                        asyncio.to_thread(
+                            to_webp,
+                            first_data,
+                            self.webp_quality,
+                            self.webp_max_width,
+                        ),
+                        asyncio.to_thread(
+                            to_webp,
+                            second_data,
+                            self.webp_quality,
+                            self.webp_max_width,
+                        ),
+                    )
+                    extension = "webp"
+                except Exception as e:
+                    logger.warning(f"[GameKee] WebP 转换失败，回退原图：{e!r}")
+
+            first_path, second_path = self.cache.save(
+                first_data,
+                second_data,
+                extension,
+            )
+            self.cache.cleanup()
 
             return first_path, second_path
 
@@ -214,45 +238,47 @@ class GameKeeArticleFetcher:
         url: str,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """
-        GET JSON。
-        """
-
-        async with session.get(
-            url,
-            headers=headers,
-        ) as response:
-
-            if response.status != 200:
-                text = await response.text()
-
-                raise RuntimeError(
-                    f"HTTP {response.status}: {url}\n"
-                    f"{text[:500]}"
-                )
-
+        """GET JSON，网络错误时重试 2 次。"""
+        last_error: Exception | None = None
+        for attempt in range(3):
             try:
-                return await response.json(content_type=None)
+                async with session.get(
+                    url,
+                    headers=headers,
+                ) as response:
+                    if response.status != 200:
+                        text = await response.text()
+                        raise RuntimeError(
+                            f"HTTP {response.status}: {url}\n"
+                            f"{text[:500]}"
+                        )
 
-            except Exception as e:
-                text = await response.text()
+                    try:
+                        return await response.json(content_type=None)
+                    except Exception as e:
+                        text = await response.text()
+                        raise RuntimeError(
+                            f"JSON 解析失败: {url}\n"
+                            f"{text[:500]}"
+                        ) from e
 
-                raise RuntimeError(
-                    f"JSON 解析失败: {url}\n"
-                    f"{text[:500]}"
-                ) from e
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+                last_error = e
+                if attempt < 2:
+                    logger.warning(
+                        f"[GameKee] 请求失败，重试（{attempt + 1}/2）：{e!r}"
+                    )
+                    await asyncio.sleep(1 + attempt)
 
-    async def _download_image(
+        raise last_error  # type: ignore[misc]
+
+    async def _download_bytes(
         self,
         session: aiohttp.ClientSession,
         url: str,
-        output_path: Path,
-    ):
+    ) -> bytes:
         """
-        下载图片。
-
-        同样携带：
-            Referer: https://www.gamekee.com/
+        下载图片字节，网络错误时重试 2 次。
         """
 
         headers = {
@@ -260,24 +286,28 @@ class GameKeeArticleFetcher:
             "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         }
 
-        async with session.get(
-            url,
-            headers=headers,
-        ) as response:
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with session.get(
+                    url,
+                    headers=headers,
+                ) as response:
+                    if response.status != 200:
+                        raise RuntimeError(
+                            f"图片下载失败 HTTP {response.status}: {url}"
+                        )
+                    return await response.read()
 
-            if response.status != 200:
-                raise RuntimeError(
-                    f"图片下载失败 HTTP {response.status}: {url}"
-                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+                last_error = e
+                if attempt < 2:
+                    logger.warning(
+                        f"[GameKee] 图片下载失败，重试（{attempt + 1}/2）：{e!r}"
+                    )
+                    await asyncio.sleep(1 + attempt)
 
-            # 先写临时文件，避免下载过程中留下损坏缓存
-            temp_path = output_path.with_suffix(".tmp")
-
-            with open(temp_path, "wb") as f:
-                async for chunk in response.content.iter_chunked(1024 * 128):
-                    f.write(chunk)
-
-            temp_path.replace(output_path)
+        raise last_error  # type: ignore[misc]
 
     # =============================================================
     # JSON 解析
@@ -397,89 +427,3 @@ class GameKeeArticleFetcher:
             )
 
         return url
-
-    # =============================================================
-    # Cache
-    # =============================================================
-
-    def _get_valid_cache(
-        self,
-    ) -> tuple[Path, Path] | None:
-        """
-        检查：
-
-            cache/actor-*.png
-            cache/active-*.png
-
-        是否存在 1 小时内的缓存。
-
-        时间戳从文件名读取。
-        """
-
-        actor_files = list(
-            self.cache_dir.glob("actor-*.png")
-        )
-
-        active_files = list(
-            self.cache_dir.glob("active-*.png")
-        )
-
-        if not actor_files or not active_files:
-            return None
-
-        actor = self._get_latest_file(actor_files)
-        active = self._get_latest_file(active_files)
-
-        if actor is None or active is None:
-            return None
-
-        now = time.time()
-
-        actor_age = now - actor.stat().st_mtime
-        active_age = now - active.stat().st_mtime
-
-        # 两个文件都必须在 1 小时内
-        if (
-            actor_age <= self.CACHE_EXPIRE
-            and active_age <= self.CACHE_EXPIRE
-        ):
-            return actor, active
-
-        return None
-
-    @staticmethod
-    def _get_latest_file(
-        files: list[Path],
-    ) -> Path | None:
-        if not files:
-            return None
-
-        return max(
-            files,
-            key=lambda p: p.stat().st_mtime,
-        )
-
-    def _cleanup_old_cache(self):
-        """
-        删除超过 1 小时的缓存文件。
-        """
-
-        now = time.time()
-
-        for path in self.cache_dir.glob(
-            "actor-*.png"
-        ):
-            try:
-                if now - path.stat().st_mtime > self.CACHE_EXPIRE:
-                    path.unlink()
-            except OSError:
-                pass
-
-        for path in self.cache_dir.glob(
-            "active-*.png"
-        ):
-            try:
-                if now - path.stat().st_mtime > self.CACHE_EXPIRE:
-                    path.unlink()
-            except OSError:
-                pass
