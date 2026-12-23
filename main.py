@@ -5,8 +5,15 @@ from astrbot.api.star import Context, Star
 from astrbot.api import logger, AstrBotConfig
 from astrbot.api.message_components import Image
 
+from .characters import (
+    CharacterLookupError,
+    FUZZY_MIN_CONFIDENCE,
+    get_guide_image_path,
+    normalize_name,
+    resolve_character_name,
+)
 from .common.reply import Reply
-from .guide import GuideService, normalize_name
+from .guide import GuideService
 from .schedule import ScheduleService
 from .stage import StageService, parse_stage_name
 
@@ -172,10 +179,32 @@ class BaGuidePlugin(Star):
             yield self._to_event_result(event, reply)
             return
 
-        name = normalize_name(raw_name)
-        logger.info(f"攻略: 原始输入「{raw_name}」→ 规范化「{name}」")
+        try:
+            name = resolve_character_name(raw_name)
+        except CharacterLookupError as exc:
+            if exc.candidates and exc.confidences[0] >= FUZZY_MIN_CONFIDENCE:
+                lines = [f"没有找到与「{raw_name}」唯一对应的角色，你是否指的是："]
+                lines.extend(
+                    f"  {index}. {candidate}"
+                    for index, candidate in enumerate(exc.candidates, 1)
+                )
+                guide_cmd = self.config.get("guide", "攻略")
+                lines.append(f"请发送「{guide_cmd} 角色完整名」重试。")
+                yield event.plain_result("\n".join(lines))
+                return
+            # 不是角色名时保留原逻辑，继续尝试 Arona 的其他攻略关键词。
+            reply = await self.guide.query(raw_name)
+            yield self._to_event_result(event, reply)
+            return
 
-        reply = await self.guide.query(name)
+        image_path = get_guide_image_path(name)
+        if image_path is not None:
+            logger.info(f"攻略: 原始输入「{raw_name}」→ 本地角色「{name}」")
+            yield self._to_event_result(event, Reply(image_path=image_path))
+            return
+
+        logger.info(f"攻略: 原始输入「{raw_name}」→ 角色「{name}」，回退到 Arona")
+        reply = await self.guide.query(normalize_name(name))
         yield self._to_event_result(event, reply)
 
     # 排期查询
