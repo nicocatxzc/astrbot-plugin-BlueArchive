@@ -39,8 +39,12 @@ try:
         GAMEKEE_ENTRY_ID_GUIDES,
         GameKeeClient,
         GameKeeError,
+        format_timestamp,
         iter_events,
+        load_image_index,
         node_text,
+        original_image_name,
+        update_image_index,
     )
 except ImportError:  # 作为独立脚本直接运行时
     from gamekee import (  # type: ignore[no-redef]
@@ -48,12 +52,16 @@ except ImportError:  # 作为独立脚本直接运行时
         GAMEKEE_ENTRY_ID_GUIDES,
         GameKeeClient,
         GameKeeError,
+        format_timestamp,
         iter_events,
+        load_image_index,
         node_text,
+        original_image_name,
+        update_image_index,
     )
 
 
-STATE_SCHEMA = 1
+STATE_SCHEMA = 2
 REVIEW_START = "格黑娜角评"
 REVIEW_END = "联动角评"
 INDEX_FILENAME = "guide_index.json"
@@ -338,6 +346,20 @@ def build_guide_index(state: dict[str, Any]) -> dict[str, str]:
     return dict(sorted(index.items()))
 
 
+def build_original_image_index(state: dict[str, Any]) -> dict[str, str]:
+    """把进度转换为 {原图文件名: 首次保存的相对路径}。"""
+    index: dict[str, str] = {}
+    for review_state in state.get("reviews", {}).values():
+        for record in (review_state.get("images") or {}).values():
+            original = record.get("original_name") or original_image_name(
+                str(record.get("url") or "")
+            )
+            paths = record.get("paths") or []
+            if original and paths:
+                index.setdefault(str(original), str(paths[0]))
+    return index
+
+
 def write_guide_index(output_root: Path, state: dict[str, Any]) -> Path:
     """原子写入角色评价图片查询索引。"""
     output_root.mkdir(parents=True, exist_ok=True)
@@ -349,6 +371,7 @@ def write_guide_index(output_root: Path, state: dict[str, Any]) -> Path:
         newline="\n",
     )
     os.replace(temp_path, index_path)
+    update_image_index(output_root, build_original_image_index(state))
     return index_path
 
 
@@ -365,6 +388,11 @@ def download_reviews(
     state = load_state(state_path)
     state["schema"] = STATE_SCHEMA
     state["entry_id"] = GAMEKEE_ENTRY_ID_GUIDES
+    # 兼容旧进度：为旧记录补齐原图名。
+    for review_state in state.get("reviews", {}).values():
+        for record in (review_state.get("images") or {}).values():
+            if not record.get("original_name") and record.get("url"):
+                record["original_name"] = original_image_name(record["url"])
 
     tree = client.get_tree(GAMEKEE_ENTRY_ID_GUIDES)
     review_nodes = get_review_nodes(tree)
@@ -379,10 +407,36 @@ def download_reviews(
     resolver = CharacterNameResolver(student_node.get("child") or [])
 
     used_paths: dict[str, str] = {}
+    original_records: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for review_state in state.get("reviews", {}).values():
         for image_id, record in (review_state.get("images") or {}).items():
             for relative in record.get("paths") or []:
                 used_paths[relative] = image_id
+            original = record.get("original_name")
+            if original:
+                original_records[str(original)].append(record)
+
+    # --restart 表示不复用上次的索引记录，强制重新下载并覆盖原图。
+    shared_image_index = {} if restart else load_image_index(output_root)
+
+    def find_duplicate_record(original: str) -> dict[str, Any] | None:
+        """按原图名找已有且有效的图片记录，供同名图片共用索引。"""
+        for candidate in original_records.get(original, []):
+            if valid_cached_image(output_root, candidate):
+                return candidate
+        relative = shared_image_index.get(original)
+        if relative:
+            path = output_root / relative
+            try:
+                data = path.read_bytes()
+            except OSError:
+                return None
+            return {
+                "paths": [relative],
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        return None
 
     source_image_count = 0
     written_file_count = 0
@@ -395,18 +449,42 @@ def download_reviews(
         folder_name = name[:-2] if name.endswith("角评") else name
         detail = client.get_detail(content_id)
         version = str(detail.get("version") or "")
+        updated_at = detail.get("updated_at")
+        try:
+            updated_at = int(updated_at) if updated_at is not None else None
+        except (TypeError, ValueError):
+            updated_at = None
+        updated_at_iso = format_timestamp(updated_at)
+        print(
+            f"[{node_index}/{len(review_nodes)}] {name}"
+            f"（v{version}，更新于 {updated_at_iso or '未知'}）"
+        )
+
+        old_state = state["reviews"].get(str(content_id))
+        if (
+            isinstance(old_state, dict)
+            and old_state.get("completed") is True
+            and old_state.get("version") == version
+            and old_state.get("updated_at") in (None, updated_at)
+        ):
+            old_state["updated_at"] = updated_at
+            old_state["updated_at_iso"] = updated_at_iso
+            source_image_count += len(old_state.get("images") or {})
+            save_state(state_path, state)
+            print("  → 最后更新时间未变，跳过已获取内容")
+            continue
+
         content = client.get_content(detail, content_id)
         digest = content_digest(content)
-        print(f"[{node_index}/{len(review_nodes)}] {name}（v{version}）")
 
         items = extract_review_items(content, resolver, content_id)
         source_image_count += len(items)
 
-        old_state = state["reviews"].get(str(content_id))
         same_revision = (
             isinstance(old_state, dict)
             and old_state.get("version") == version
             and old_state.get("content_sha256") == digest
+            and old_state.get("updated_at") in (None, updated_at)
         )
         if not same_revision:
             if isinstance(old_state, dict):
@@ -418,6 +496,8 @@ def download_reviews(
                 "name": name,
                 "folder": folder_name,
                 "version": version,
+                "updated_at": updated_at,
+                "updated_at_iso": updated_at_iso,
                 "content_sha256": digest,
                 "images": {},
             }
@@ -426,6 +506,8 @@ def download_reviews(
             print(f"  → 新版本/首次抓取，共 {len(items)} 张图片")
         else:
             review_state = old_state
+            review_state["updated_at"] = updated_at
+            review_state["updated_at_iso"] = updated_at_iso
 
         images_state = review_state.setdefault("images", {})
         planned_paths: dict[str, str] = {}
@@ -443,6 +525,30 @@ def download_reviews(
             ):
                 for relative in cached.get("paths") or []:
                     planned_paths[relative] = key
+                continue
+
+            original = original_image_name(url)
+            duplicate = find_duplicate_record(original)
+            if duplicate is not None:
+                duplicate_path = str(duplicate["paths"][0])
+                record = {
+                    "url": url,
+                    "original_name": original,
+                    "targets": expected_targets,
+                    "paths": [duplicate_path for _ in expected_targets],
+                    "bytes": duplicate.get("bytes"),
+                    "sha256": duplicate.get("sha256"),
+                }
+                images_state[key] = record
+                original_records[original].append(record)
+                shared_image_index[original] = duplicate_path
+                for relative in record["paths"]:
+                    planned_paths[relative] = key
+                save_state(state_path, state)
+                print(
+                    f"  [{item_index}/{len(items)}] {targets[0]}"
+                    f"（原图同名，跳过抓取：{original}）"
+                )
                 continue
 
             data = client.get_bytes(url)
@@ -466,11 +572,14 @@ def download_reviews(
                 used_paths[relative] = key
             images_state[key] = {
                 "url": url,
+                "original_name": original,
                 "targets": expected_targets,
                 "paths": relative_paths,
                 "bytes": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
+            original_records[original].append(images_state[key])
+            shared_image_index[original] = relative_paths[0]
             save_state(state_path, state)
             written_file_count += len(relative_paths)
             print(
@@ -481,6 +590,7 @@ def download_reviews(
         review_state["completed"] = True
         save_state(state_path, state)
 
+    save_state(state_path, state)
     write_guide_index(output_root, state)
     return source_image_count, written_file_count
 

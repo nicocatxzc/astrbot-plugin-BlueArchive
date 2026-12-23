@@ -8,15 +8,23 @@ characters 目录下的两个爬虫共用此模块：
 from __future__ import annotations
 
 import json
+import os
+import random
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlsplit
 
 
 GAMEKEE_BASE = "https://www.gamekee.com"
 GAMEKEE_ENTRY_ID_CHARACTERS = 23941
 GAMEKEE_ENTRY_ID_GUIDES = 137392
+GAMEKEE_ENTRY_ID_STAGES = 50284
+IMAGE_INDEX_FILENAME = "image_index.json"
+CRAWL_DELAY_RANGE = (0.2, 0.5)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -40,9 +48,16 @@ def normalize_url(url: str) -> str:
 class GameKeeClient:
     """同步访问 GameKee 的公共客户端，带请求头、重试与解析。"""
 
-    def __init__(self, *, timeout: float = 30, retries: int = 3) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 30,
+        retries: int = 3,
+        delay_range: tuple[float, float] = CRAWL_DELAY_RANGE,
+    ) -> None:
         self.timeout = timeout
         self.retries = retries
+        self.delay_range = delay_range
         self.headers = {
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh-TW;q=0.9,zh;q=0.8",
@@ -54,10 +69,17 @@ class GameKeeClient:
             "X-Requested-With": "XMLHttpRequest",
         }
 
+    def _delay(self) -> None:
+        """每次实际请求前随机等待 0.x 秒，避免触发 GameKee 限流。"""
+        low, high = self.delay_range
+        if high > 0:
+            time.sleep(random.uniform(low, high))
+
     def get_json(self, url: str) -> Any:
         """GET JSON，网络或网关错误时重试。"""
         last_error: Exception | None = None
         for attempt in range(self.retries):
+            self._delay()
             try:
                 request = Request(url, headers=self.headers)
                 with urlopen(request, timeout=self.timeout) as response:
@@ -81,6 +103,7 @@ class GameKeeClient:
             "User-Agent": USER_AGENT,
         }
         for attempt in range(self.retries):
+            self._delay()
             try:
                 request = Request(url, headers=headers)
                 with urlopen(request, timeout=self.timeout) as response:
@@ -159,6 +182,67 @@ class GameKeeClient:
     def get_content_by_id(self, content_id: int) -> tuple[dict[str, Any], list[Any]]:
         detail = self.get_detail(content_id)
         return detail, self.get_content(detail, content_id)
+
+
+def original_image_name(url: str) -> str:
+    """从图片地址提取 GameKee 原图文件名，用于跨页面去重。"""
+    path = urlsplit(str(url)).path
+    name = unquote(path.rsplit("/", 1)[-1]).strip()
+    return name or "unnamed"
+
+
+def format_timestamp(value: Any) -> str | None:
+    """把 GameKee 的 Unix 秒级更新时间转成 UTC ISO 字符串。"""
+    if value is None:
+        return None
+    try:
+        timestamp = int(value)
+        return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(
+            timespec="seconds"
+        )
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def load_image_index(output_root: str | Path) -> dict[str, str]:
+    """读取跨爬虫共用的 {原图文件名: 相对 data 路径} 索引。"""
+    path = Path(output_root) / IMAGE_INDEX_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(name): str(relative)
+        for name, relative in data.items()
+        if isinstance(name, str) and isinstance(relative, str)
+    }
+
+
+def update_image_index(
+    output_root: str | Path,
+    entries: dict[str, str],
+) -> Path:
+    """合并并原子写入原图名索引，不覆盖其它爬虫写入的条目。"""
+    root = Path(output_root)
+    index = load_image_index(root)
+    index.update(
+        {
+            str(name): str(relative)
+            for name, relative in entries.items()
+            if name and relative
+        }
+    )
+    path = root / IMAGE_INDEX_FILENAME
+    temp_path = path.with_name(path.name + ".tmp")
+    temp_path.write_text(
+        json.dumps(dict(sorted(index.items())), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.replace(temp_path, path)
+    return path
 
 
 def walk_options(options: list[dict[str, Any]]) -> list[dict[str, Any]]:

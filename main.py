@@ -8,8 +8,8 @@ from astrbot.api.message_components import Image
 from .characters import (
     CharacterLookupError,
     FUZZY_MIN_CONFIDENCE,
+    NO_DATA_MESSAGE,
     get_guide_image_path,
-    normalize_name,
     resolve_character_name,
 )
 from .common.reply import Reply
@@ -27,7 +27,7 @@ class BaGuidePlugin(Star):
         self.config = config
         self.guide = GuideService(CACHE_ROOT, config)
         self.schedule = ScheduleService(CACHE_ROOT, config)
-        self.stage = StageService(CACHE_ROOT, config)
+        self.stage = StageService()
 
     @staticmethod
     def _to_event_result(event: AstrMessageEvent, reply: Reply):
@@ -171,11 +171,6 @@ class BaGuidePlugin(Star):
                 f"攻略: 原始输入「{raw_name}」→ 关卡「{stage_name}」"
             )
             reply = await self.stage.query(chapter, stage_name)
-            if reply is None:
-                logger.info(
-                    f"[GameKee-Stage] 回退到 Arona：{stage_name}"
-                )
-                reply = await self.guide.query(stage_name)
             yield self._to_event_result(event, reply)
             return
 
@@ -192,9 +187,7 @@ class BaGuidePlugin(Star):
                 lines.append(f"请发送「{guide_cmd} 角色完整名」重试。")
                 yield event.plain_result("\n".join(lines))
                 return
-            # 不是角色名时保留原逻辑，继续尝试 Arona 的其他攻略关键词。
-            reply = await self.guide.query(raw_name)
-            yield self._to_event_result(event, reply)
+            yield event.plain_result(NO_DATA_MESSAGE)
             return
 
         image_path = get_guide_image_path(name)
@@ -203,9 +196,8 @@ class BaGuidePlugin(Star):
             yield self._to_event_result(event, Reply(image_path=image_path))
             return
 
-        logger.info(f"攻略: 原始输入「{raw_name}」→ 角色「{name}」，回退到 Arona")
-        reply = await self.guide.query(normalize_name(name))
-        yield self._to_event_result(event, reply)
+        logger.info(f"攻略: 本地没有角色「{name}」的攻略图片")
+        yield event.plain_result(NO_DATA_MESSAGE)
 
     # 排期查询
     async def _handle_schedule(self, event: AstrMessageEvent, name: str):
@@ -226,29 +218,25 @@ class BaGuidePlugin(Star):
 
         if target in ("", "全部", "all", "ALL"):
             guide_count = self.guide.clear_cache()
-            stage_count = self.stage.clear_cache()
             schedule_count = self.schedule.clear_cache()
             parts = [
                 f"攻略 {guide_count} 个文件",
-                f"关卡 {stage_count} 个文件",
                 f"排期 {schedule_count} 个文件",
             ]
         elif target == "攻略":
             guide_count = self.guide.clear_cache()
-            stage_count = self.stage.clear_cache()
-            parts = [
-                f"攻略 {guide_count} 个文件",
-                f"关卡 {stage_count} 个文件",
-            ]
+            parts = [f"攻略 {guide_count} 个文件"]
         elif target.lower() in ("关卡", "stage"):
-            stage_count = self.stage.clear_cache()
-            parts = [f"关卡 {stage_count} 个文件"]
+            yield event.plain_result(
+                "关卡攻略直接读取 data/stage 本地数据包，无需刷新缓存。"
+            )
+            return
         elif target == "排期":
             schedule_count = self.schedule.clear_cache()
             parts = [f"排期 {schedule_count} 个文件"]
         else:
             yield event.plain_result(
-                f"用法：{refresh_cmd} [攻略|关卡|排期]\n"
+                f"用法：{refresh_cmd} [攻略|排期]\n"
                 "不填参数会同时清空全部缓存。"
             )
             return

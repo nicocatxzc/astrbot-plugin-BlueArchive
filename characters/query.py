@@ -15,7 +15,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 CHARACTERS_FILE = DATA_DIR / "characters.json"
 GUIDE_INDEX_FILE = DATA_DIR / "guide_index.json"
+STAGE_INDEX_FILE = DATA_DIR / "stage_index.json"
 FUZZY_MIN_CONFIDENCE = 0.75
+NO_DATA_MESSAGE = "无相关攻略数据，请联系管理员下载数据包"
 
 
 class CharacterLookupError(LookupError):
@@ -175,6 +177,25 @@ def _guide_index() -> dict[str, str]:
     }
 
 
+@lru_cache(maxsize=1)
+def _stage_index() -> dict[str, list[str]]:
+    """读取 update_stage.py 生成的 {关卡名: [相对 data 路径, ...]}。"""
+    try:
+        data = json.loads(STAGE_INDEX_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        name: [str(item) for item in relative_paths]
+        for name, relative_paths in data.items()
+        if isinstance(name, str)
+        and isinstance(relative_paths, list)
+        and relative_paths
+        and all(isinstance(item, str) for item in relative_paths)
+    }
+
+
 def _candidate_scores(raw_name: str, limit: int) -> list[tuple[str, float]]:
     official_exact, form_to_names, entries = _character_index()
     if not entries:
@@ -265,10 +286,22 @@ def get_guide_image_path(name: str) -> Path | None:
     return path if path.is_file() else None
 
 
+def get_stage_image_paths(stage_name: str) -> list[Path] | None:
+    """按关卡名返回本地关卡攻略图片的绝对路径列表；没有数据返回 None。"""
+    relative_paths = _stage_index().get(str(stage_name or "").strip().upper())
+    if not relative_paths:
+        return None
+    paths = [DATA_DIR / relative for relative in relative_paths]
+    if not all(path.is_file() for path in paths):
+        return None
+    return paths or None
+
+
 def reload_character_data() -> None:
     """清除内存索引；更新 data 目录后调用，无需重启即可读取新数据。"""
     _character_index.cache_clear()
     _guide_index.cache_clear()
+    _stage_index.cache_clear()
 
 
 __all__ = [
@@ -276,8 +309,11 @@ __all__ = [
     "DATA_DIR",
     "FUZZY_MIN_CONFIDENCE",
     "GUIDE_INDEX_FILE",
+    "NO_DATA_MESSAGE",
+    "STAGE_INDEX_FILE",
     "CharacterLookupError",
     "get_guide_image_path",
+    "get_stage_image_paths",
     "normalize_name",
     "reload_character_data",
     "resolve_character_name",

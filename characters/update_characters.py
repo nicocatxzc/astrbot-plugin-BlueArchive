@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import time
 import unicodedata
@@ -30,6 +31,7 @@ try:
     from .gamekee import (
         GameKeeClient,
         GameKeeError,
+        CRAWL_DELAY_RANGE,
         USER_AGENT,
         walk_options,
     )
@@ -37,6 +39,7 @@ except ImportError:  # 作为独立脚本直接运行时
     from gamekee import (  # type: ignore[no-redef]
         GameKeeClient,
         GameKeeError,
+        CRAWL_DELAY_RANGE,
         USER_AGENT,
         walk_options,
     )
@@ -61,6 +64,7 @@ def fetch_kivo_json(url: str, *, timeout: float = 30, retries: int = 3) -> Any:
     """访问非 GameKee 的 Kivo 接口。"""
     last_error: Exception | None = None
     for attempt in range(retries):
+        time.sleep(random.uniform(*CRAWL_DELAY_RANGE))
         try:
             request = Request(url, headers=KIVO_HEADERS)
             with urlopen(request, timeout=timeout) as response:
