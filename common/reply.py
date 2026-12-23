@@ -11,3 +11,4 @@ class Reply:
     text: str | None = None
     image_path: Path | None = None
     image_url: str | None = None
+    image_paths: list[Path] | None = None

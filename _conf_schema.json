@@ -8,7 +8,7 @@
         "type": "string",
         "default": "刷新缓存",
         "description": "缓存刷新指令触发词",
-        "hint": "发送「刷新缓存」清空全部缓存，也可带「攻略」或「排期」参数"
+        "hint": "发送「刷新缓存」清空全部缓存，也可带「攻略」「关卡」或「排期」参数"
     },
     "image_format": {
         "type": "string",

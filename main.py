@@ -8,6 +8,7 @@ from astrbot.api.message_components import Image
 from .common.reply import Reply
 from .guide import GuideService, normalize_name
 from .schedule import ScheduleService
+from .stage import StageService, parse_stage_name
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 CACHE_ROOT = PLUGIN_DIR / "cache"
@@ -19,6 +20,7 @@ class BaGuidePlugin(Star):
         self.config = config
         self.guide = GuideService(CACHE_ROOT, config)
         self.schedule = ScheduleService(CACHE_ROOT, config)
+        self.stage = StageService(CACHE_ROOT, config)
 
     @staticmethod
     def _to_event_result(event: AstrMessageEvent, reply: Reply):
@@ -27,6 +29,11 @@ class BaGuidePlugin(Star):
         if reply.image_path is not None:
             return event.chain_result([
                 Image.fromFileSystem(str(reply.image_path))
+            ])
+        if reply.image_paths:
+            return event.chain_result([
+                Image.fromFileSystem(str(path))
+                for path in reply.image_paths
             ])
         if reply.image_url is not None:
             return event.image_result(reply.image_url)
@@ -145,8 +152,24 @@ class BaGuidePlugin(Star):
         if not raw_name:
             yield event.plain_result(
                 f"📖 碧蓝档案攻略查询\n"
-                f"用法：{self.config.get('guide', '攻略')} <学生名>\n"
+                f"用法：{self.config.get('guide', '攻略')} <学生名或关卡号>\n"
+                "关卡：30-1 / H30-1\n"
             )
+            return
+
+        stage_info = parse_stage_name(raw_name)
+        if stage_info is not None:
+            chapter, stage_name = stage_info
+            logger.info(
+                f"攻略: 原始输入「{raw_name}」→ 关卡「{stage_name}」"
+            )
+            reply = await self.stage.query(chapter, stage_name)
+            if reply is None:
+                logger.info(
+                    f"[GameKee-Stage] 回退到 Arona：{stage_name}"
+                )
+                reply = await self.guide.query(stage_name)
+            yield self._to_event_result(event, reply)
             return
 
         name = normalize_name(raw_name)
@@ -174,21 +197,30 @@ class BaGuidePlugin(Star):
 
         if target in ("", "全部", "all", "ALL"):
             guide_count = self.guide.clear_cache()
+            stage_count = self.stage.clear_cache()
             schedule_count = self.schedule.clear_cache()
             parts = [
                 f"攻略 {guide_count} 个文件",
+                f"关卡 {stage_count} 个文件",
                 f"排期 {schedule_count} 个文件",
             ]
         elif target == "攻略":
             guide_count = self.guide.clear_cache()
-            parts = [f"攻略 {guide_count} 个文件"]
+            stage_count = self.stage.clear_cache()
+            parts = [
+                f"攻略 {guide_count} 个文件",
+                f"关卡 {stage_count} 个文件",
+            ]
+        elif target.lower() in ("关卡", "stage"):
+            stage_count = self.stage.clear_cache()
+            parts = [f"关卡 {stage_count} 个文件"]
         elif target == "排期":
             schedule_count = self.schedule.clear_cache()
             parts = [f"排期 {schedule_count} 个文件"]
         else:
             yield event.plain_result(
-                f"用法：{refresh_cmd} [攻略|排期]\n"
-                f"不填参数会同时刷新攻略和排期缓存。"
+                f"用法：{refresh_cmd} [攻略|关卡|排期]\n"
+                "不填参数会同时清空全部缓存。"
             )
             return
 
